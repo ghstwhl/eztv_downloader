@@ -7,11 +7,11 @@ Fetches TV show torrents from the EZTV API and queues them in Transmission.
 ## Features
 
 - Fetches torrent metadata from the EZTV API with concurrent page requests
+- Falls back across EZTV API mirrors and retires unreachable mirrors for the rest of the run
 - Picks the best torrent per episode (HEVC > H265 > X265 > H264 > X264; 1080p > 720p > HDTV > 480p)
 - Falls back to the most-seeded torrent when codec and resolution preferences don't match
 - Adds torrents to Transmission via RPC
 - Tracks downloaded episodes in a JSON cache (`~/.eztv/downloader.json`)
-- Retries transient API errors with exponential backoff
 - Auto-converts legacy v1 cache format to v2
 
 ## Requirements
@@ -89,7 +89,7 @@ Then just run `eztv` from anywhere.
 2. **Connect to Transmission** — establishes an RPC connection with the configured host and port.
 3. **Read cache** — loads `~/.eztv/downloader.json`, auto-converting v1 caches to v2 format if needed.
 4. **Perform early-exit actions** — `--purge`, `--deactivate`, `--activate`, `--add`, `--list`, and `--list-downloaded` return immediately after their work is done.
-5. **Fetch EZTV data** — fetches torrent metadata across multiple API pages concurrently (5 workers), with URL fallback and retry/backoff on transient errors.
+5. **Fetch EZTV data** — fetches torrent metadata across multiple API pages concurrently (5 workers). Each page falls back across the EZTV API mirror pool; a mirror that times out or refuses a connection is retired for the rest of the run.
 6. **Match torrents** — for each active show, finds available seasons and episodes in the EZTV data. Picks the best torrent by codec and resolution preference, falling back to the most-seeded option.
 7. **Queue in Transmission** — adds the chosen magnet link to Transmission via RPC.
 8. **Update cache** — records newly downloaded episodes and writes the cache back to disk.
@@ -121,9 +121,9 @@ The cache lives at `~/.eztv/downloader.json`. The v2 format:
 ## Notes
 
 - **Transmission must be running** with RPC enabled. If the script can't connect, it exits with a clear error message including the host and port it tried.
-- The EZTV API is accessed at `eztvx.to` and `eztv.tf` as fallback. No API key is required.
+- The EZTV API is accessed through a mirror pool (`eztv.wf`, `eztv.tf`, `eztv.yt`), falling back to the next mirror on failure. No API key is required.
 - IMDB metadata (show titles and URLs) is fetched from the IMDB suggestion API when adding new shows.
-- Page fetching is concurrent (5 threads) to minimize total wait time. Each individual page still benefits from URL fallback and retry/backoff.
+- Page fetching is concurrent (5 threads) to minimize total wait time. Each page tries the remaining live mirrors, and mirrors that time out or refuse a connection are skipped for the rest of the run; the pool resets on the next run.
 
 ## Running tests
 
