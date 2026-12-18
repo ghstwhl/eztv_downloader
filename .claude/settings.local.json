@@ -29,7 +29,12 @@
       "Bash(python3 -m venv /tmp/test_venv7)",
       "Bash(/tmp/test_venv7/bin/pip install *)",
       "Bash(/tmp/test_venv7/bin/python -m pytest -v)",
-      "Bash(/tmp/test_venv7/bin/python *)"
+      "Bash(/tmp/test_venv7/bin/python *)",
+      "Skill(claude-api)",
+      "Bash(bash -n /Users/merlin/.local/bin/claude_deepseek.sh)",
+      "WebFetch(domain:wiki.seeedstudio.com)",
+      "WebFetch(domain:meshtastic.org)",
+      "WebFetch(domain:forum.seeedstudio.com)"
     ]
   }
 }
