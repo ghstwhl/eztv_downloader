@@ -66,6 +66,7 @@ python eztv.py
 | `--list` | List all tracked shows with status, URL, and title. |
 | `--list-downloaded` | Dump the full cache as JSON. |
 | `--deactivate IMDB_ID` | Mark a show inactive (keep its download history). Repeatable. |
+| `--activate IMDB_ID` | Mark a previously deactivated show active again. Repeatable. |
 | `--purge IMDB_ID` | Remove a show and its download history entirely. Repeatable. |
 | `--only IMDB_ID` | For this run, only process the given shows. Repeatable. |
 | `--transmission-host HOST` | Transmission RPC host. Default: `localhost`. |
@@ -87,7 +88,7 @@ Then just run `eztv` from anywhere.
 1. **Parse CLI args** — determines which action to take (add shows, list, download, etc).
 2. **Connect to Transmission** — establishes an RPC connection with the configured host and port.
 3. **Read cache** — loads `~/.eztv/downloader.json`, auto-converting v1 caches to v2 format if needed.
-4. **Perform early-exit actions** — `--purge`, `--deactivate`, `--add`, `--list`, and `--list-downloaded` return immediately after their work is done.
+4. **Perform early-exit actions** — `--purge`, `--deactivate`, `--activate`, `--add`, `--list`, and `--list-downloaded` return immediately after their work is done.
 5. **Fetch EZTV data** — fetches torrent metadata across multiple API pages concurrently (5 workers), with URL fallback and retry/backoff on transient errors.
 6. **Match torrents** — for each active show, finds available seasons and episodes in the EZTV data. Picks the best torrent by codec and resolution preference, falling back to the most-seeded option.
 7. **Queue in Transmission** — adds the chosen magnet link to Transmission via RPC.

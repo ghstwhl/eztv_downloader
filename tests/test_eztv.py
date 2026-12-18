@@ -224,3 +224,62 @@ def test_main_skips_inactive_shows(monkeypatch, tmp_path):
     assert mock_tc.add_torrent.call_count == 1
     call_args = mock_tc.add_torrent.call_args
     assert call_args[0][0] == 'm_active'
+
+
+def test_activate_shows_restores_status_and_keeps_history():
+    """Activating flips inactive shows to active without touching history."""
+    cache_dict = {
+        'version': 2,
+        'shows': {
+            '111': {'title': 'Active Show', 'url': 'u111', 'status': 'active', 'seasons': {'1': {'1': 'm1'}}},
+            '222': {'title': 'Inactive Show', 'url': 'u222', 'status': 'inactive', 'seasons': {'1': {'1': 'm2'}}},
+            '333': {'title': 'Still Inactive', 'url': 'u333', 'status': 'inactive', 'seasons': {}},
+        }
+    }
+
+    result = eztv.activate_shows(cache_dict, ['222', '999'])
+
+    assert result['shows']['222']['status'] == 'active'
+    assert result['shows']['222']['seasons'] == {'1': {'1': 'm2'}}
+    assert result['shows']['333']['status'] == 'inactive'
+    assert '999' not in result['shows']
+
+
+def test_main_activate_flag_updates_cache_and_skips_download(monkeypatch):
+    """--activate marks the given shows active, writes the cache, and exits."""
+    import unittest.mock as mock
+
+    cache_dict = {
+        'version': 2,
+        'shows': {
+            '222': {'title': 'Inactive Show', 'url': 'u222', 'status': 'inactive', 'seasons': {'1': {'1': 'm2'}}},
+            '333': {'title': 'Other Inactive', 'url': 'u333', 'status': 'inactive', 'seasons': {}},
+        }
+    }
+    written = []
+
+    def fake_write(data):
+        written.append(json.loads(json.dumps(data)))
+        return True
+
+    def fail_fetch(page_count):
+        raise AssertionError("--activate should exit before fetching EZTV data")
+
+    mock_tc = mock.MagicMock()
+
+    monkeypatch.setattr(eztv, 'read_cache', lambda: cache_dict)
+    monkeypatch.setattr(eztv, 'write_cache', fake_write)
+    monkeypatch.setattr(eztv, 'fetch_eztv_data', fail_fetch)
+    monkeypatch.setattr(eztv.transmissionrpc, 'Client', lambda *a, **kw: mock_tc)
+    monkeypatch.setattr(sys, 'argv', ['eztv.py', '--activate', '222', '--activate', '333'])
+
+    eztv.main()
+
+    assert written == [{
+        'version': 2,
+        'shows': {
+            '222': {'title': 'Inactive Show', 'url': 'u222', 'status': 'active', 'seasons': {'1': {'1': 'm2'}}},
+            '333': {'title': 'Other Inactive', 'url': 'u333', 'status': 'active', 'seasons': {}},
+        }
+    }]
+    assert mock_tc.add_torrent.call_count == 0

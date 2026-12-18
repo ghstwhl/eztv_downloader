@@ -52,6 +52,7 @@ def cli():
     parser.add_argument('--list', action='store_true', help="List all shows being tracked.")
     parser.add_argument('--list-downloaded', action='store_true', help="List downloaded episodes.")
     parser.add_argument('--deactivate', action='append', help="Deactivate shows in the cache, but retain the data.")
+    parser.add_argument('--activate', action='append', help="Activate previously deactivated shows in the cache.")
     parser.add_argument('--purge', action='append', help="Purge shows from the cache")
     parser.add_argument('--only', action='append', help="For this run, only download these shows.")
     parser.add_argument('--transmission-host', default='localhost', help="Transmission RPC host. Default: localhost")
@@ -163,6 +164,14 @@ def remove_shows(cache_dict, shows):
         if imdb_id in cache_dict['shows']:
             logger.info(f"Deactivating {cache_dict['shows'][imdb_id]['title']}")
             cache_dict['shows'][imdb_id]['status'] = 'inactive'
+    return cache_dict
+
+def activate_shows(cache_dict, shows):
+    """Mark shows active"""
+    for imdb_id in shows:
+        if imdb_id in cache_dict['shows']:
+            logger.info(f"Activating {cache_dict['shows'][imdb_id]['title']}")
+            cache_dict['shows'][imdb_id]['status'] = 'active'
     return cache_dict
 
 def list_shows(cache_dict):
@@ -326,6 +335,12 @@ def main():
     if args.deactivate:
         logger.info("--deactivate handling...")
         cache_dict = remove_shows(cache_dict, args.deactivate)
+        write_cache(cache_dict)
+        return
+
+    if args.activate:
+        logger.info("--activate handling...")
+        cache_dict = activate_shows(cache_dict, args.activate)
         write_cache(cache_dict)
         return
 
