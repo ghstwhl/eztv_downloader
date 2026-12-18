@@ -2,6 +2,8 @@ import os
 import json
 import types
 import sys
+import time
+from collections import defaultdict
 import pytest
 
 import sys
@@ -283,3 +285,143 @@ def test_main_activate_flag_updates_cache_and_skips_download(monkeypatch):
         }
     }]
     assert mock_tc.add_torrent.call_count == 0
+
+
+# --- Dead-mirror retirement -------------------------------------------------
+
+class _MirrorResp:
+    """Minimal stand-in for a requests.Response from an API mirror."""
+
+    def __init__(self, status_code=200, data=None):
+        self.status_code = status_code
+        self._data = data if data is not None else {}
+        self.url = "https://eztv.example/api/get-torrents"
+        self.request = None
+        self.reason = "OK"
+        self.text = json.dumps(self._data)
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise eztv.requests.exceptions.HTTPError()
+
+    def json(self):
+        return self._data
+
+
+def _reset_pool():
+    """Clear retirement state via the real entry point, fetching nothing."""
+    eztv.fetch_eztv_data(0)
+
+
+def _calls_per_url(monkeypatch, handler):
+    """Install a requests.get stub recording how often each URL is contacted.
+
+    handler(url, page) returns a response or raises.
+    """
+    calls = defaultdict(int)
+
+    def side_effect(url, params=None, headers=None, timeout=None):
+        calls[url] += 1
+        return handler(url, (params or {}).get('page'))
+
+    monkeypatch.setattr(eztv.requests, 'get', side_effect)
+    return calls
+
+
+def _torrent(page):
+    return {
+        'torrents': [{
+            'imdb_id': str(page), 'season': 1, 'episode': page,
+            'filename': f'p{page}.mkv', 'magnet_url': f'm{page}', 'seeds': 1,
+        }]
+    }
+
+
+def test_timed_out_mirror_is_not_contacted_again_for_later_pages(monkeypatch):
+    """Once a mirror times out it leaves the pool for the rest of the run."""
+    _reset_pool()
+    dead_url = eztv.API_URLS[0]
+
+    def handler(url, page):
+        if url == dead_url:
+            raise eztv.requests.exceptions.ReadTimeout()
+        return _MirrorResp(200, _torrent(page))
+
+    calls = _calls_per_url(monkeypatch, handler)
+
+    assert eztv._fetch_single_page(0)
+    assert calls[dead_url] == 1, "first page should try the dead mirror exactly once"
+
+    assert eztv._fetch_single_page(1)
+    assert calls[dead_url] == 1, "dead mirror was contacted again on a later page"
+
+
+def test_first_timeout_falls_over_to_next_mirror_without_backoff(monkeypatch):
+    """Failover is immediate — no retry loop, no backoff sleep."""
+    _reset_pool()
+    sleeps = []
+    monkeypatch.setattr(time, 'sleep', lambda s: sleeps.append(s))
+
+    def handler(url, page):
+        if url == eztv.API_URLS[0]:
+            raise eztv.requests.exceptions.ReadTimeout()
+        return _MirrorResp(200, _torrent(page))
+
+    calls = _calls_per_url(monkeypatch, handler)
+
+    assert eztv._fetch_single_page(0) == [{'imdb_id': '0', 'season': 1, 'episode': 0,
+                                           'filename': 'p0.mkv', 'magnet_url': 'm0', 'seeds': 1}]
+    assert calls[eztv.API_URLS[1]] == 1, "should fall over to the next mirror immediately"
+    assert sleeps == [], f"expected no backoff sleeping, got {sleeps}"
+
+
+def test_all_mirrors_retired_fails_fast(monkeypatch):
+    """With the pool empty, remaining pages return immediately."""
+    _reset_pool()
+
+    def handler(url, page):
+        raise eztv.requests.exceptions.ReadTimeout()
+
+    calls = _calls_per_url(monkeypatch, handler)
+
+    assert eztv._fetch_single_page(0) == []
+    assert sum(calls.values()) == len(eztv.API_URLS), "each mirror tried once"
+
+    assert eztv._fetch_single_page(1) == []
+    assert sum(calls.values()) == len(eztv.API_URLS), "no mirror should be retried once all are dead"
+
+
+def test_retired_mirrors_are_restored_for_a_subsequent_run(monkeypatch):
+    """Retirement lasts one run; the next run gets the full pool back."""
+    _reset_pool()
+    dead_url = eztv.API_URLS[0]
+
+    def handler(url, page):
+        if url == dead_url:
+            raise eztv.requests.exceptions.ReadTimeout()
+        return _MirrorResp(200, _torrent(page))
+
+    calls = _calls_per_url(monkeypatch, handler)
+
+    eztv.fetch_eztv_data(1)
+    assert calls[dead_url] == 1
+
+    eztv.fetch_eztv_data(1)
+    assert calls[dead_url] == 2, "new run should retry a mirror retired in the previous run"
+
+
+def test_http_error_does_not_retire_a_mirror(monkeypatch):
+    """A server-side HTTP error is not proof the mirror is unreachable."""
+    _reset_pool()
+    flaky_url = eztv.API_URLS[0]
+
+    def handler(url, page):
+        if url == flaky_url:
+            return _MirrorResp(500, {})
+        return _MirrorResp(200, _torrent(page))
+
+    calls = _calls_per_url(monkeypatch, handler)
+
+    assert eztv._fetch_single_page(0)
+    assert eztv._fetch_single_page(1)
+    assert calls[flaky_url] == 2, "an HTTP 500 should not remove the mirror from the pool"

@@ -11,7 +11,7 @@ import re
 import transmission_rpc as transmissionrpc
 import requests
 import sys
-import time
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
@@ -19,13 +19,17 @@ logger = logging.getLogger(__name__)
 
 
 API_URLS = [
-    "https://eztvx.to/api/get-torrents",
-    "https://eztv.tf/api/get-torrents"
+    "https://eztv.wf/api/get-torrents",
+    "https://eztv.tf/api/get-torrents",
+    "https://eztv.yt/api/get-torrents",
 ]
 
-# Retry/backoff configuration for HTTP requests
-REQUEST_MAX_RETRIES = 3
-REQUEST_BACKOFF_FACTOR = 0.5
+# Mirrors that failed during the current run. A mirror is retired the first
+# time it times out or refuses a connection, so the remaining pages skip it
+# instead of each paying its timeout again. Reset once per run by
+# fetch_eztv_data(); guarded by a lock because pages are fetched concurrently.
+_dead_mirrors = set()
+_dead_mirrors_lock = threading.Lock()
 
 # Home directory of the user running the script
 HOMEDIR = os.path.expanduser("~")
@@ -203,54 +207,92 @@ def add_shows(cache_dict, shows):
                 }
     return cache_dict
 
+def _reset_mirror_pool():
+    """Restore the full mirror pool. Called once at the start of each run."""
+    with _dead_mirrors_lock:
+        _dead_mirrors.clear()
+
+
+def _alive_api_urls():
+    """Snapshot of the mirrors that have not been retired during this run."""
+    with _dead_mirrors_lock:
+        return [url for url in API_URLS if url not in _dead_mirrors]
+
+
+def _is_alive(url):
+    """Whether a mirror is still worth contacting."""
+    with _dead_mirrors_lock:
+        return url not in _dead_mirrors
+
+
+def _retire_mirror(url, err):
+    """Drop a mirror from the pool for the remainder of the run."""
+    with _dead_mirrors_lock:
+        if url in _dead_mirrors:
+            return
+        _dead_mirrors.add(url)
+        remaining = len(API_URLS) - len(_dead_mirrors)
+    reason = str(err) or type(err).__name__
+    logger.warning(f"Mirror {url} failed ({reason}) - removing from pool for this run")
+    if remaining == 0:
+        logger.error("All EZTV mirrors have failed; remaining pages will be skipped")
+
+
 def _fetch_single_page(page):
-    """Fetch a single page of torrent data, trying each API URL with retry/backoff.
+    """Fetch a single page of torrent data, falling back across API mirrors.
+
+    A mirror that times out or refuses the connection is retired for the rest of
+    the run, so no later page pays for the same dead mirror again. The fallback
+    chain is the retry mechanism: a page gets one attempt per usable mirror.
 
     Returns:
-        list of torrent dicts on success, empty list on failure, or None to signal
-        a 404 (no more pages available).
+        list of torrent dicts on success, or an empty list on failure.
     """
-    for url_index, current_url in enumerate(API_URLS):
-        for attempt in range(1, REQUEST_MAX_RETRIES + 1):
-            try:
-                params = {'limit': 100, 'page': page}
-                resp = requests.get(current_url, params=params, headers=HTTP_HEADERS, timeout=10)
-                resp.raise_for_status()
+    alive = _alive_api_urls()
+    if not alive:
+        # Every mirror is already retired this run; there is nothing to try and
+        # no point logging the same failure again for each remaining page.
+        return []
 
-                if resp.status_code == 404:
-                    return None
-                if resp.status_code != 200:
-                    logger.error(f"HTTP {resp.status_code}: {resp.reason} - {resp.url}")
-                    break
+    for index, current_url in enumerate(alive):
+        # Another worker may have retired this mirror while we queued for it.
+        if not _is_alive(current_url):
+            continue
 
+        try:
+            params = {'limit': 100, 'page': page}
+            resp = requests.get(current_url, params=params, headers=HTTP_HEADERS, timeout=10)
+            resp.raise_for_status()
+
+            # NOTE: raise_for_status() has already raised for any 4xx, so this
+            # branch is unreachable and a 404 ends up falling through to the
+            # next mirror instead of ending pagination. Left as-is deliberately;
+            # see the note on fetch_eztv_data before changing it.
+            if resp.status_code == 404:
+                return None
+            if resp.status_code != 200:
+                logger.error(f"HTTP {resp.status_code}: {resp.reason} - {resp.url}")
+            else:
                 try:
                     parsed_data = resp.json()
                 except ValueError as err:
                     logger.error(f"Failed to parse JSON for page {page}: {err}")
-                    break
-
-                if 'torrents' in parsed_data:
-                    return parsed_data['torrents']
-                return []
-
-            except requests.exceptions.RequestException as err:
-                if attempt == REQUEST_MAX_RETRIES:
-                    logger.error(
-                        f"Error fetching page {page} from {current_url}: {err} "
-                        f"(failed after {REQUEST_MAX_RETRIES} attempts)"
-                    )
                 else:
-                    sleep_time = REQUEST_BACKOFF_FACTOR * (2 ** (attempt - 1))
-                    logger.warning(
-                        f"Transient error fetching page {page}: {err}. "
-                        f"Retrying in {sleep_time:.1f}s... (attempt {attempt}/{REQUEST_MAX_RETRIES})"
-                    )
-                    time.sleep(sleep_time)
+                    if 'torrents' in parsed_data:
+                        return parsed_data['torrents']
+                    return []
 
-        if url_index < len(API_URLS) - 1:
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as err:
+            _retire_mirror(current_url, err)
+        except requests.exceptions.RequestException as err:
+            # The mirror answered, just not usefully - it is reachable, so it
+            # stays in the pool. Fall through to the next one.
+            logger.error(f"Error fetching page {page} from {current_url}: {err}")
+
+        if any(_is_alive(url) for url in alive[index + 1:]):
             logger.info(f"Trying next API URL for page {page}...")
 
-    logger.warning(f"Failed to fetch page {page} from all API URLs")
+    logger.error(f"Failed to fetch page {page} from all available mirrors")
     return []
 
 
@@ -258,9 +300,16 @@ def fetch_eztv_data(page_count):
     """Retrieve torrent data from the EZTV API using concurrent page fetches.
 
     Pages are fetched in parallel via ThreadPoolExecutor while each individual
-    page still benefits from URL fallback and retry/backoff on transient errors.
+    page still benefits from URL fallback across the mirror pool. Mirrors that
+    fail are retired until the next run.
+
+    A None result from a page means a 404 and stops pagination, but that path is
+    currently unreachable - see the note in _fetch_single_page. A 404 is treated
+    as an ordinary failure, so pages are fetched until the API returns an empty
+    torrent list.
     """
     logger.info("Fetching EZTV data...")
+    _reset_mirror_pool()
     torrents = []
 
     with ThreadPoolExecutor(max_workers=5) as executor:
