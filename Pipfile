@@ -4,7 +4,7 @@ url = "https://pypi.org/simple"
 verify_ssl = true
 
 [packages]
-transmission-rpc = ">=7.0"
+transmission-rpc = ">=7.0.13"
 requests = ">=2.32.5"
 
 
